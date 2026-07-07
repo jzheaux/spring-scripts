@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASE_DIR="$HOME/code/spring-projects"
+
+usage() {
+    cat <<'EOF'
+Usage: sgit <project> <branch> [git args...]
+
+Runs `git -C <path> [git args...]`, where <path> is computed from the
+project and branch using Spring's OSS/commercial support windows.
+
+  <project>  Short project name (e.g. security, ldap, session), or a full
+             local directory name starting with "spring-" (e.g.
+             spring-security-commercial), used verbatim.
+  <branch>   The branch/generation, e.g. 5.7.x, 7.0.x, 6.5.11.x, main, ...
+
+Resolution rules when <project> is a short name:
+  - A four-segment version like 6.5.11.x is always a commercial-only
+    patch branch (regardless of what the Spring API says) ->
+      spring-<project>-commercial
+  - A three-segment generation like 5.7.x is looked up via
+    api.spring.io/projects/spring-<project>/generations:
+      - OSS        -> spring-<project>
+      - Commercial -> spring-<project>-commercial
+      - EOL        -> error (no active git use expected on EOL branches)
+      - not found  -> error
+  - Any other branch name (main, master, a feature branch, ...) falls
+    back to the OSS repo -> spring-<project>
+
+If <project> already starts with "spring-", it's used as the directory
+name as-is, with no OSS/commercial detection, e.g.:
+  sgit spring-security-commercial 7.0.x log
+
+Examples:
+  sgit security 5.7.x log
+  sgit security 6.5.11.x log
+  sgit ldap 3.2.x status
+  sgit spring-security-commercial 7.0.x log
+EOF
+    exit 1
+}
+
+[[ $# -lt 2 || "$1" == "-h" || "$1" == "--help" ]] && usage
+
+PROJECT="$1"
+BRANCH="$2"
+shift 2
+
+if [[ "$PROJECT" == spring-* ]]; then
+    DIR_NAME="$PROJECT"
+elif [[ "$BRANCH" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.x$ ]]; then
+    # Four-segment patch branch (e.g. 6.5.11.x): these are always
+    # commercial-only, whether or not the Spring API's generations list
+    # (which only tracks three-segment generations) knows about them.
+    DIR_NAME="spring-${PROJECT}-commercial"
+elif [[ "$BRANCH" =~ ^[0-9]+\.[0-9]+\.x$ ]]; then
+    API_URL="https://api.spring.io/projects/spring-${PROJECT}/generations"
+    RESPONSE=$(curl -sf --max-time 15 "$API_URL" 2>/dev/null) || {
+        echo "Error: could not fetch generation data for 'spring-${PROJECT}' from ${API_URL}" >&2
+        exit 1
+    }
+
+    GEN=$(echo "$RESPONSE" | jq -r --arg ver "$BRANCH" \
+        '._embedded.generations[] | select(.name == $ver) |
+         [.ossSupportEndDate, .commercialSupportEndDate] | @tsv')
+
+    if [[ -z "$GEN" ]]; then
+        echo "Error: branch '${BRANCH}' is not a known generation for 'spring-${PROJECT}'." >&2
+        echo "  Run 'spring-support ${PROJECT}' to see available generations," >&2
+        echo "  or pass the full directory name, e.g.:" >&2
+        echo "    sgit spring-${PROJECT}-commercial ${BRANCH} ..." >&2
+        exit 1
+    fi
+
+    IFS=$'\t' read -r oss_end comm_end <<< "$GEN"
+    TODAY=$(date +%Y-%m-%d)
+
+    if [[ ! "$TODAY" > "$oss_end" ]]; then
+        DIR_NAME="spring-${PROJECT}"
+    elif [[ ! "$TODAY" > "$comm_end" ]]; then
+        DIR_NAME="spring-${PROJECT}-commercial"
+    else
+        echo "Error: '${BRANCH}' of spring-${PROJECT} is End of Life (commercial support ended ${comm_end})." >&2
+        echo "  Not expecting active git use of an EOL branch; pass the full directory name to force it:" >&2
+        echo "    sgit spring-${PROJECT}-commercial ${BRANCH} ..." >&2
+        exit 1
+    fi
+else
+    # Not a recognized version pattern (main, master, a feature branch, ...).
+    DIR_NAME="spring-${PROJECT}"
+fi
+
+PROJECT_PATH="$BASE_DIR/$DIR_NAME/$BRANCH"
+
+if [[ ! -d "$PROJECT_PATH" ]]; then
+    echo "Error: directory not found: $PROJECT_PATH" >&2
+    exit 1
+fi
+
+exec git -C "$PROJECT_PATH" "$@"
